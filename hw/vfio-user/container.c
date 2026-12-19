@@ -15,8 +15,10 @@
 #include "hw/vfio-user/trace.h"
 #include "hw/vfio/vfio-device.h"
 #include "hw/vfio/vfio-listener.h"
+#include "hw/pci/pci_device.h"
 #include "system/ramblock.h"
 #include "qapi/error.h"
+#include "qemu/error-report.h"
 
 /*
  * When DMA space is the physical address space, the region add/del listeners
@@ -87,7 +89,8 @@ static int vfio_user_dma_map(const VFIOContainer *bcontainer, hwaddr iova,
 {
     VFIOUserContainer *container = VFIO_IOMMU_USER(bcontainer);
 
-    int fd = memory_region_get_fd(mrp);
+    /* peer MMIO has no RAM block and so no file descriptor */
+    int fd = memory_region_is_ram(mrp) ? memory_region_get_fd(mrp) : -1;
     Error *local_err = NULL;
     int ret = 0;
 
@@ -154,6 +157,110 @@ static int vfio_user_dma_map(const VFIOContainer *bcontainer, hwaddr iova,
     return ret;
 }
 
+static bool vfio_user_in_bar(PCIDevice *pdev, MemoryRegion *mr)
+{
+    for (; mr != NULL; mr = mr->container) {
+        for (int i = 0; i < PCI_ROM_SLOT; i++) {
+            if (pdev->io_regions[i].memory == mr) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/*
+ * The page-aligned part of a section that lies in a BAR of another PCI
+ * device, or false for any other section. Only whole pages are mapped, so a
+ * BAR smaller than a page, and the part of a page that a subregion such as an
+ * MSI-X table splits off, cannot be reached. Behind a vIOMMU that translates
+ * the device's DMA, every section is an IOMMU region and nothing is mapped.
+ */
+static bool vfio_user_peer_range(VFIOUserContainer *container,
+                                 MemoryRegionSection *section,
+                                 hwaddr *iova, hwaddr *size)
+{
+    VFIOContainer *bcontainer = VFIO_IOMMU(container);
+    MemoryRegion *mr = section->mr;
+    Object *owner = memory_region_owner(mr);
+    hwaddr pgsize = 1ULL << ctz64(bcontainer->pgsizes);
+    hwaddr start, end;
+
+    if (memory_region_is_ram(mr) || memory_region_is_iommu(mr) ||
+        memory_region_is_romd(mr)) {
+        return false;
+    }
+    /* As vfio_listener_skipped_section(): a BAR being sized lands here */
+    if (section->offset_within_address_space & (1ULL << 63)) {
+        return false;
+    }
+    if (owner == NULL || owner == container->owner ||
+        object_dynamic_cast(owner, TYPE_PCI_DEVICE) == NULL ||
+        !vfio_user_in_bar(PCI_DEVICE(owner), mr)) {
+        return false;
+    }
+
+    start = ROUND_UP(section->offset_within_address_space, pgsize);
+    end = ROUND_DOWN(section->offset_within_address_space +
+                     int128_get64(section->size), pgsize);
+    if (end <= start) {
+        return false;
+    }
+
+    *iova = start;
+    *size = end - start;
+    return true;
+}
+
+static void vfio_user_peer_region_add(MemoryListener *listener,
+                                      MemoryRegionSection *section)
+{
+    VFIOUserContainer *container = container_of(listener, VFIOUserContainer,
+                                                peer_listener);
+    hwaddr iova, size;
+    int ret;
+
+    if (!vfio_user_peer_range(container, section, &iova, &size)) {
+        return;
+    }
+
+    trace_vfio_user_peer_map(memory_region_name(section->mr), iova, size);
+    ret = vfio_user_dma_map(VFIO_IOMMU(container), iova, size, NULL,
+                            section->readonly, section->mr);
+    if (ret) {
+        warn_report("vfio-user: cannot map peer MMIO %s at 0x%"HWADDR_PRIx
+                    "+0x%"HWADDR_PRIx": %s", memory_region_name(section->mr),
+                    iova, size, strerror(-ret));
+    }
+}
+
+static void vfio_user_peer_region_del(MemoryListener *listener,
+                                      MemoryRegionSection *section)
+{
+    VFIOUserContainer *container = container_of(listener, VFIOUserContainer,
+                                                peer_listener);
+    hwaddr iova, size;
+    int ret;
+
+    if (!vfio_user_peer_range(container, section, &iova, &size)) {
+        return;
+    }
+
+    trace_vfio_user_peer_unmap(memory_region_name(section->mr), iova, size);
+    ret = vfio_user_dma_unmap(VFIO_IOMMU(container), iova, size, NULL, false);
+    if (ret) {
+        warn_report("vfio-user: cannot unmap peer MMIO %s at 0x%"HWADDR_PRIx
+                    "+0x%"HWADDR_PRIx": %s", memory_region_name(section->mr),
+                    iova, size, strerror(-ret));
+    }
+}
+
+static const MemoryListener vfio_user_peer_listener = {
+    .name = "vfio-user-peer",
+    .region_add = vfio_user_peer_region_add,
+    .region_del = vfio_user_peer_region_del,
+};
+
 static int
 vfio_user_set_dirty_page_tracking(const VFIOContainer *bcontainer,
                                     bool start, Error **errp)
@@ -194,6 +301,7 @@ static VFIOUserContainer *vfio_user_create_container(VFIODevice *vbasedev,
 
     container = VFIO_IOMMU_USER(object_new(TYPE_VFIO_IOMMU_USER));
     container->proxy = vbasedev->proxy;
+    container->owner = vbasedev->ops->vfio_get_object(vbasedev);
     return container;
 }
 
@@ -238,6 +346,12 @@ vfio_user_container_connect(AddressSpace *as, VFIODevice *vbasedev,
         goto listener_release_exit;
     }
 
+    if (container->proxy->flags & VFIO_PROXY_PEER_MMIO) {
+        container->peer_listener = vfio_user_peer_listener;
+        memory_listener_register(&container->peer_listener, as);
+        container->peer_listener_registered = true;
+    }
+
     bcontainer->initialized = true;
 
     return container;
@@ -268,6 +382,10 @@ static void vfio_user_container_disconnect(VFIOUserContainer *container)
 
     ram_block_uncoordinated_discard_disable(false);
 
+    if (container->peer_listener_registered) {
+        memory_listener_unregister(&container->peer_listener);
+        container->peer_listener_registered = false;
+    }
     vfio_listener_unregister(bcontainer);
     if (vioc->release) {
         vioc->release(bcontainer);
