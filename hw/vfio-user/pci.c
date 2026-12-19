@@ -11,6 +11,7 @@
 #include "qapi/qapi-type-infos-sockets.h"
 #include "qapi-visit-sockets.h"
 #include "qemu/error-report.h"
+#include "qemu/log.h"
 #include "migration/blocker.h"
 
 #include "hw/core/qdev-properties.h"
@@ -86,6 +87,25 @@ static void vfio_user_msix_teardown(VFIOPCIDevice *vdev)
     vdev->msix->pba_region = NULL;
 }
 
+/*
+ * Answer a failed DMA request. A request that asked for no reply gets none,
+ * so its failure is logged as a guest error, since the server made the
+ * access on the guest's behalf.
+ */
+static void vfio_user_dma_fail(VFIOUserProxy *proxy, VFIOUserDMARW *msg,
+                               int error)
+{
+    if (msg->hdr.flags & VFIO_USER_NO_REPLY) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "vfio-user: %s of %"PRIu64" bytes at 0x%"PRIx64
+                      " failed: %s\n",
+                      msg->hdr.command == VFIO_USER_DMA_READ ? "DMA read"
+                                                             : "DMA write",
+                      msg->count, msg->offset, strerror(error));
+    }
+    vfio_user_send_error(proxy, &msg->hdr, error);
+}
+
 static void vfio_user_dma_read(VFIOPCIDevice *vdev, VFIOUserDMARW *msg)
 {
     PCIDevice *pdev = PCI_DEVICE(vdev);
@@ -99,7 +119,7 @@ static void vfio_user_dma_read(VFIOPCIDevice *vdev, VFIOUserDMARW *msg)
         return;
     }
     if (msg->count > proxy->max_xfer_size) {
-        vfio_user_send_error(proxy, &msg->hdr, E2BIG);
+        vfio_user_dma_fail(proxy, msg, E2BIG);
         return;
     }
 
@@ -124,17 +144,17 @@ static void vfio_user_dma_read(VFIOPCIDevice *vdev, VFIOUserDMARW *msg)
         vfio_user_send_reply(proxy, &res->hdr, size);
         break;
     case MEMTX_ERROR:
-        vfio_user_send_error(proxy, &res->hdr, EFAULT);
+        vfio_user_dma_fail(proxy, res, EFAULT);
         break;
     case MEMTX_DECODE_ERROR:
-        vfio_user_send_error(proxy, &res->hdr, ENODEV);
+        vfio_user_dma_fail(proxy, res, ENODEV);
         break;
     case MEMTX_ACCESS_ERROR:
-        vfio_user_send_error(proxy, &res->hdr, EPERM);
+        vfio_user_dma_fail(proxy, res, EPERM);
         break;
     default:
         error_printf("vfio_user_dma_read unknown error %d\n", r);
-        vfio_user_send_error(vdev->vbasedev.proxy, &res->hdr, EINVAL);
+        vfio_user_dma_fail(proxy, res, EINVAL);
     }
 }
 
@@ -151,7 +171,7 @@ static void vfio_user_dma_write(VFIOPCIDevice *vdev, VFIOUserDMARW *msg)
     }
     /* make sure transfer count isn't larger than the message data */
     if (msg->count > msg->hdr.size - sizeof(*msg)) {
-        vfio_user_send_error(proxy, &msg->hdr, E2BIG);
+        vfio_user_dma_fail(proxy, msg, E2BIG);
         return;
     }
 
@@ -175,17 +195,17 @@ static void vfio_user_dma_write(VFIOPCIDevice *vdev, VFIOUserDMARW *msg)
         vfio_user_send_reply(proxy, &res->hdr, sizeof(*res));
         break;
     case MEMTX_ERROR:
-        vfio_user_send_error(proxy, &res->hdr, EFAULT);
+        vfio_user_dma_fail(proxy, res, EFAULT);
         break;
     case MEMTX_DECODE_ERROR:
-        vfio_user_send_error(proxy, &res->hdr, ENODEV);
+        vfio_user_dma_fail(proxy, res, ENODEV);
         break;
     case MEMTX_ACCESS_ERROR:
-        vfio_user_send_error(proxy, &res->hdr, EPERM);
+        vfio_user_dma_fail(proxy, res, EPERM);
         break;
     default:
         error_printf("vfio_user_dma_write unknown error %d\n", r);
-        vfio_user_send_error(vdev->vbasedev.proxy, &res->hdr, EINVAL);
+        vfio_user_dma_fail(proxy, res, EINVAL);
     }
 }
 

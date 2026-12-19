@@ -920,6 +920,11 @@ void vfio_user_send_error(VFIOUserProxy *proxy, VFIOUserHdr *hdr, int error)
 {
     Error *local_err = NULL;
 
+    if (hdr->flags & VFIO_USER_NO_REPLY) {
+        g_free(hdr);
+        return;
+    }
+
     /*
      * convert header to associated reply
      */
