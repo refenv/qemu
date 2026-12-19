@@ -78,10 +78,15 @@ typedef struct {
 #define VFIO_USER_CAP_MIGR              "migration"
 #define VFIO_USER_CAP_MULTI             "write_multiple"
 #define VFIO_USER_CAP_SPARSE_MMAP_FDS   "sparse_mmap_fds"
+#define VFIO_USER_CAP_TWIN_SOCKET       "twin_socket"
 
 /* "migration" members */
 #define VFIO_USER_CAP_PGSIZE            "pgsize"
 #define VFIO_USER_CAP_MAX_BITMAP        "max_bitmap_size"
+
+/* "twin_socket" members */
+#define VFIO_USER_CAP_TWIN_SUPPORTED    "supported"
+#define VFIO_USER_CAP_TWIN_FD_INDEX     "fd_index"
 
 /*
  * Max FDs mainly comes into play when a device supports multiple interrupts

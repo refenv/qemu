@@ -25,6 +25,9 @@
 
 static IOThread *vfio_user_iothread;
 
+/* the most file descriptors accepted with the server's version reply */
+#define VFIO_USER_TWIN_MAX_FDS 4
+
 static void vfio_user_shutdown(VFIOUserProxy *proxy);
 static VFIOUserMsg *vfio_user_getmsg(VFIOUserProxy *proxy, VFIOUserHdr *hdr,
                                      VFIOUserFDs *fds);
@@ -47,9 +50,30 @@ static inline void vfio_user_set_error(VFIOUserHdr *hdr, uint32_t err)
 
 static void vfio_user_shutdown(VFIOUserProxy *proxy)
 {
-    qio_channel_shutdown(proxy->ioc, QIO_CHANNEL_SHUTDOWN_READ, NULL);
-    qio_channel_set_aio_fd_handler(proxy->ioc, proxy->ctx, NULL,
-                                   proxy->ctx, NULL, NULL);
+    VFIOUserChannel *chans[] = { &proxy->main, &proxy->twin };
+
+    for (int i = 0; i < ARRAY_SIZE(chans); i++) {
+        if (chans[i]->ioc == NULL) {
+            continue;
+        }
+        qio_channel_shutdown(chans[i]->ioc, QIO_CHANNEL_SHUTDOWN_READ, NULL);
+        qio_channel_set_aio_fd_handler(chans[i]->ioc, proxy->ctx, NULL,
+                                       proxy->ctx, NULL, NULL);
+    }
+}
+
+/*
+ * The channel a message is sent on. In twin-socket mode the client's replies
+ * answer the server's commands, which arrive on the twin channel.
+ */
+static VFIOUserChannel *vfio_user_send_chan(VFIOUserProxy *proxy,
+                                            VFIOUserMsg *msg)
+{
+    if (proxy->twin.ioc != NULL &&
+        (msg->hdr->flags & VFIO_USER_TYPE) == VFIO_USER_REPLY) {
+        return &proxy->twin;
+    }
+    return &proxy->main;
 }
 
 /*
@@ -59,9 +83,10 @@ static void vfio_user_shutdown(VFIOUserProxy *proxy)
  * -1: *errp will be populated
  * otherwise: bytes written
  */
-static ssize_t vfio_user_send_qio(VFIOUserProxy *proxy, VFIOUserMsg *msg,
+static ssize_t vfio_user_send_qio(VFIOUserChannel *chan, VFIOUserMsg *msg,
                                   Error **errp)
 {
+    VFIOUserProxy *proxy = chan->proxy;
     VFIOUserFDs *fds =  msg->fds;
     struct iovec iov = {
         .iov_base = msg->hdr,
@@ -76,7 +101,7 @@ static ssize_t vfio_user_send_qio(VFIOUserProxy *proxy, VFIOUserMsg *msg,
         fdp = fds->fds;
     }
 
-    ret = qio_channel_writev_full(proxy->ioc, &iov, 1, fdp, numfds, 0, errp);
+    ret = qio_channel_writev_full(chan->ioc, &iov, 1, fdp, numfds, 0, errp);
 
     if (ret == -1) {
         vfio_user_set_error(msg->hdr, EIO);
@@ -182,22 +207,22 @@ static void vfio_user_process(VFIOUserProxy *proxy, VFIOUserMsg *msg)
 /*
  * Complete a partial message read
  */
-static int vfio_user_complete(VFIOUserProxy *proxy, Error **errp)
+static int vfio_user_complete(VFIOUserChannel *chan, Error **errp)
 {
-    VFIOUserMsg *msg = proxy->part_recv;
-    size_t msgleft = proxy->recv_left;
+    VFIOUserMsg *msg = chan->part_recv;
+    size_t msgleft = chan->recv_left;
     char *data;
     int ret;
 
     data = (char *)msg->hdr + (msg->hdr->size - msgleft);
     while (msgleft > 0) {
-        ret = qio_channel_read(proxy->ioc, data, msgleft, errp);
+        ret = qio_channel_read(chan->ioc, data, msgleft, errp);
 
         /* error or would block */
         if (ret <= 0) {
             /* try for rest on next iternation */
             if (ret == QIO_CHANNEL_ERR_BLOCK) {
-                proxy->recv_left = msgleft;
+                chan->recv_left = msgleft;
             }
             return ret;
         }
@@ -210,18 +235,19 @@ static int vfio_user_complete(VFIOUserProxy *proxy, Error **errp)
     /*
      * Read complete message, process it.
      */
-    proxy->part_recv = NULL;
-    proxy->recv_left = 0;
-    vfio_user_process(proxy, msg);
+    chan->part_recv = NULL;
+    chan->recv_left = 0;
+    vfio_user_process(chan->proxy, msg);
 
     /* return positive value */
     return 1;
 }
 
-static int vfio_user_recv_hdr(VFIOUserProxy *proxy, Error **errp,
+static int vfio_user_recv_hdr(VFIOUserChannel *chan, Error **errp,
                               VFIOUserHdr *hdr, int **fdp, size_t *numfdp,
                               bool *isreply)
 {
+    VFIOUserProxy *proxy = chan->proxy;
     struct iovec iov = {
         .iov_base = hdr,
         .iov_len = sizeof(*hdr),
@@ -231,7 +257,7 @@ static int vfio_user_recv_hdr(VFIOUserProxy *proxy, Error **errp,
     /*
      * Read header
      */
-    ret = qio_channel_readv_full(proxy->ioc, &iov, 1, fdp, numfdp, 0,
+    ret = qio_channel_readv_full(chan->ioc, &iov, 1, fdp, numfdp, 0,
                                  errp);
     if (ret == QIO_CHANNEL_ERR_BLOCK) {
         return ret;
@@ -279,22 +305,24 @@ static int vfio_user_recv_hdr(VFIOUserProxy *proxy, Error **errp,
  * For replies, find matching outgoing request and wake any waiters.
  * For requests, queue in incoming list and run request BH.
  */
-static int vfio_user_recv_one(VFIOUserProxy *proxy, Error **errp)
+static int vfio_user_recv_one(VFIOUserChannel *chan, Error **errp)
 {
+    VFIOUserProxy *proxy = chan->proxy;
     g_autofree int *fdp = NULL;
     VFIOUserMsg *msg = NULL;
     bool isreply = false;
     size_t msgleft = 0;
     size_t numfds = 0;
     char *data = NULL;
+    bool fds_copied = false;
     VFIOUserHdr hdr;
     int i, ret;
 
     /*
      * Complete any partial reads
      */
-    if (proxy->part_recv != NULL) {
-        ret = vfio_user_complete(proxy, errp);
+    if (chan->part_recv != NULL) {
+        ret = vfio_user_complete(chan, errp);
 
         /* still not complete, try later */
         if (ret == QIO_CHANNEL_ERR_BLOCK) {
@@ -307,11 +335,23 @@ static int vfio_user_recv_one(VFIOUserProxy *proxy, Error **errp)
         /* else fall into reading another msg */
     }
 
-    ret = vfio_user_recv_hdr(proxy, errp, &hdr, &fdp, &numfds, &isreply);
+    ret = vfio_user_recv_hdr(chan, errp, &hdr, &fdp, &numfds, &isreply);
     if (ret < 0) {
         if (ret == QIO_CHANNEL_ERR_BLOCK) {
             return ret;
         }
+        goto fatal;
+    }
+
+    /*
+     * In twin-socket mode, replies come on main and commands on twin. The
+     * body of a message on the wrong socket is still in the stream, so the
+     * stream is no longer trusted.
+     */
+    if (proxy->twin.ioc != NULL && isreply != (chan == &proxy->main)) {
+        error_setg(errp, "%s on the wrong socket",
+                   isreply ? "reply" : "command");
+        ret = -1;
         goto fatal;
     }
 
@@ -363,6 +403,7 @@ static int vfio_user_recv_one(VFIOUserProxy *proxy, Error **errp)
         }
 
         memcpy(msg->fds->fds, fdp, numfds * sizeof(int));
+        fds_copied = true;
     } else if (msg->fds != NULL) {
         /*
          * recv_fds holds the capacity of msg->fds->fds on entry; reset it
@@ -378,15 +419,15 @@ static int vfio_user_recv_one(VFIOUserProxy *proxy, Error **errp)
 
     msgleft = hdr.size - sizeof(hdr);
     while (msgleft > 0) {
-        ret = qio_channel_read(proxy->ioc, data, msgleft, errp);
+        ret = qio_channel_read(chan->ioc, data, msgleft, errp);
 
         /*
          * We'll complete this read on the next go around; keep track of the
          * partial message until then.
          */
         if (ret == QIO_CHANNEL_ERR_BLOCK) {
-            proxy->part_recv = msg;
-            proxy->recv_left = msgleft;
+            chan->part_recv = msg;
+            chan->recv_left = msgleft;
             return ret;
         }
 
@@ -418,6 +459,9 @@ fatal:
 err:
     for (i = 0; i < numfds; i++) {
         close(fdp[i]);
+        if (fds_copied) {
+            msg->fds->fds[i] = -1;
+        }
     }
     if (msg != NULL) {
         if (msg->type == VFIO_MSG_REQ) {
@@ -441,14 +485,15 @@ err:
 
 static void vfio_user_recv(void *opaque)
 {
-    VFIOUserProxy *proxy = opaque;
+    VFIOUserChannel *chan = opaque;
+    VFIOUserProxy *proxy = chan->proxy;
 
     QEMU_LOCK_GUARD(&proxy->lock);
 
     if (proxy->state == VFIO_PROXY_CONNECTED) {
         Error *local_err = NULL;
 
-        while (vfio_user_recv_one(proxy, &local_err) == 0) {
+        while (vfio_user_recv_one(chan, &local_err) == 0) {
             ;
         }
 
@@ -463,19 +508,22 @@ static void vfio_user_recv(void *opaque)
  *
  * Sent async messages are freed, others are moved to pending queue.
  */
-static ssize_t vfio_user_send_one(VFIOUserProxy *proxy, Error **errp)
+static ssize_t vfio_user_send_one(VFIOUserChannel *chan, Error **errp)
 {
+    VFIOUserProxy *proxy = chan->proxy;
     VFIOUserMsg *msg;
     ssize_t ret;
 
-    msg = QTAILQ_FIRST(&proxy->outgoing);
-    ret = vfio_user_send_qio(proxy, msg, errp);
+    msg = QTAILQ_FIRST(&chan->outgoing);
+    ret = vfio_user_send_qio(chan, msg, errp);
     if (ret < 0) {
         return ret;
     }
 
-    QTAILQ_REMOVE(&proxy->outgoing, msg, next);
-    proxy->num_outgoing--;
+    QTAILQ_REMOVE(&chan->outgoing, msg, next);
+    if (chan == &proxy->main) {
+        proxy->num_outgoing--;
+    }
     if (msg->type == VFIO_MSG_ASYNC) {
         vfio_user_recycle(proxy, msg);
     } else {
@@ -492,16 +540,17 @@ static ssize_t vfio_user_send_one(VFIOUserProxy *proxy, Error **errp)
  */
 static void vfio_user_send(void *opaque)
 {
-    VFIOUserProxy *proxy = opaque;
+    VFIOUserChannel *chan = opaque;
+    VFIOUserProxy *proxy = chan->proxy;
 
     QEMU_LOCK_GUARD(&proxy->lock);
 
     if (proxy->state == VFIO_PROXY_CONNECTED) {
-        while (!QTAILQ_EMPTY(&proxy->outgoing)) {
+        while (!QTAILQ_EMPTY(&chan->outgoing)) {
             Error *local_err = NULL;
             int ret;
 
-            ret = vfio_user_send_one(proxy, &local_err);
+            ret = vfio_user_send_one(chan, &local_err);
 
             if (ret == QIO_CHANNEL_ERR_BLOCK) {
                 return;
@@ -510,11 +559,11 @@ static void vfio_user_send(void *opaque)
                 return;
             }
         }
-        qio_channel_set_aio_fd_handler(proxy->ioc, proxy->ctx,
-                                       vfio_user_recv, NULL, NULL, proxy);
+        qio_channel_set_aio_fd_handler(chan->ioc, proxy->ctx,
+                                       vfio_user_recv, NULL, NULL, chan);
 
         /* queue empty - send any pending multi write msgs */
-        if (proxy->wr_multi != NULL) {
+        if (chan == &proxy->main && proxy->wr_multi != NULL) {
             vfio_user_flush_multi(proxy);
         }
     }
@@ -613,6 +662,8 @@ static void vfio_user_request(void *opaque)
 static bool vfio_user_send_queued(VFIOUserProxy *proxy, VFIOUserMsg *msg,
                                   Error **errp)
 {
+    VFIOUserChannel *chan = vfio_user_send_chan(proxy, msg);
+    bool counted = chan == &proxy->main;
     int ret;
 
     /* older coalesced writes go first */
@@ -624,9 +675,11 @@ static bool vfio_user_send_queued(VFIOUserProxy *proxy, VFIOUserMsg *msg,
     /*
      * Unsent outgoing msgs - add to tail
      */
-    if (!QTAILQ_EMPTY(&proxy->outgoing)) {
-        QTAILQ_INSERT_TAIL(&proxy->outgoing, msg, next);
-        proxy->num_outgoing++;
+    if (!QTAILQ_EMPTY(&chan->outgoing)) {
+        QTAILQ_INSERT_TAIL(&chan->outgoing, msg, next);
+        if (counted) {
+            proxy->num_outgoing++;
+        }
         return true;
     }
 
@@ -636,15 +689,17 @@ static bool vfio_user_send_queued(VFIOUserProxy *proxy, VFIOUserMsg *msg,
     if (proxy->flags & VFIO_PROXY_FORCE_QUEUED) {
         ret = QIO_CHANNEL_ERR_BLOCK;
     } else {
-        ret = vfio_user_send_qio(proxy, msg, errp);
+        ret = vfio_user_send_qio(chan, msg, errp);
     }
 
     if (ret == QIO_CHANNEL_ERR_BLOCK) {
-        QTAILQ_INSERT_HEAD(&proxy->outgoing, msg, next);
-        proxy->num_outgoing = 1;
-        qio_channel_set_aio_fd_handler(proxy->ioc, proxy->ctx,
+        QTAILQ_INSERT_HEAD(&chan->outgoing, msg, next);
+        if (counted) {
+            proxy->num_outgoing = 1;
+        }
+        qio_channel_set_aio_fd_handler(chan->ioc, proxy->ctx,
                                        vfio_user_recv, proxy->ctx,
-                                       vfio_user_send, proxy);
+                                       vfio_user_send, chan);
         return true;
     }
     if (ret == -1) {
@@ -733,7 +788,7 @@ bool vfio_user_send_wait(VFIOUserProxy *proxy, VFIOUserHdr *hdr,
                                      proxy->wait_time)) {
                 VFIOUserMsgQ *list;
 
-                list = msg->pending ? &proxy->pending : &proxy->outgoing;
+                list = msg->pending ? &proxy->pending : &proxy->main.outgoing;
                 QTAILQ_REMOVE(list, msg, next);
                 error_setg_errno(errp, ETIMEDOUT,
                                  "timed out waiting for reply");
@@ -811,7 +866,7 @@ void vfio_user_wait_reqs(VFIOUserProxy *proxy)
                                      proxy->wait_time)) {
                 VFIOUserMsgQ *list;
 
-                list = msg->pending ? &proxy->pending : &proxy->outgoing;
+                list = msg->pending ? &proxy->pending : &proxy->main.outgoing;
                 QTAILQ_REMOVE(list, msg, next);
                 error_printf("vfio_wait_reqs - timed out\n");
                 break;
@@ -941,7 +996,9 @@ VFIOUserProxy *vfio_user_connect_dev(SocketAddress *addr, Error **errp)
 
     proxy = g_malloc0(sizeof(VFIOUserProxy));
     proxy->sockname = g_strdup_printf("unix:%s", sockname);
-    proxy->ioc = ioc;
+    proxy->main.proxy = proxy;
+    proxy->main.ioc = ioc;
+    proxy->twin.proxy = proxy;
 
     /* init defaults */
     proxy->max_xfer_size = VFIO_USER_DEF_MAX_XFER;
@@ -964,7 +1021,8 @@ VFIOUserProxy *vfio_user_connect_dev(SocketAddress *addr, Error **errp)
     proxy->ctx = iothread_get_aio_context(vfio_user_iothread);
     proxy->req_bh = qemu_bh_new(vfio_user_request, proxy);
 
-    QTAILQ_INIT(&proxy->outgoing);
+    QTAILQ_INIT(&proxy->main.outgoing);
+    QTAILQ_INIT(&proxy->twin.outgoing);
     QTAILQ_INIT(&proxy->incoming);
     QTAILQ_INIT(&proxy->free);
     QTAILQ_INIT(&proxy->pending);
@@ -985,8 +1043,8 @@ void vfio_user_set_handler(VFIODevice *vbasedev,
 
     proxy->request = handler;
     proxy->req_arg = req_arg;
-    qio_channel_set_aio_fd_handler(proxy->ioc, proxy->ctx,
-                                   vfio_user_recv, NULL, NULL, proxy);
+    qio_channel_set_aio_fd_handler(proxy->main.ioc, proxy->ctx,
+                                   vfio_user_recv, NULL, NULL, &proxy->main);
 }
 
 void vfio_user_disconnect(VFIOUserProxy *proxy)
@@ -1003,15 +1061,24 @@ void vfio_user_disconnect(VFIOUserProxy *proxy)
             error_printf("vfio_user_disconnect: outstanding requests\n");
         }
     }
-    object_unref(OBJECT(proxy->ioc));
-    proxy->ioc = NULL;
+    object_unref(OBJECT(proxy->main.ioc));
+    proxy->main.ioc = NULL;
+    if (proxy->twin.ioc != NULL) {
+        object_unref(OBJECT(proxy->twin.ioc));
+        proxy->twin.ioc = NULL;
+    }
     qemu_bh_delete(proxy->req_bh);
     proxy->req_bh = NULL;
 
     proxy->state = VFIO_PROXY_CLOSING;
-    QTAILQ_FOREACH_SAFE(r1, &proxy->outgoing, next, r2) {
+    QTAILQ_FOREACH_SAFE(r1, &proxy->main.outgoing, next, r2) {
         qemu_cond_destroy(&r1->cv);
-        QTAILQ_REMOVE(&proxy->outgoing, r1, next);
+        QTAILQ_REMOVE(&proxy->main.outgoing, r1, next);
+        g_free(r1);
+    }
+    QTAILQ_FOREACH_SAFE(r1, &proxy->twin.outgoing, next, r2) {
+        qemu_cond_destroy(&r1->cv);
+        QTAILQ_REMOVE(&proxy->twin.outgoing, r1, next);
         g_free(r1);
     }
     QTAILQ_FOREACH_SAFE(r1, &proxy->incoming, next, r2) {
@@ -1256,6 +1323,48 @@ static bool check_sparse_mmap_fds(VFIOUserProxy *proxy, QObject *qobj,
     return true;
 }
 
+static bool check_twin_socket(VFIOUserProxy *proxy, QObject *qobj,
+                              Error **errp)
+{
+    QDict *qdict = qobject_to(QDict, qobj);
+    QObject *supported;
+    QObject *index;
+    QBool *qb;
+    QNum *qn;
+    int64_t fd_index;
+
+    if (qdict == NULL) {
+        error_setg(errp, "malformed %s", VFIO_USER_CAP_TWIN_SOCKET);
+        return false;
+    }
+
+    supported = qdict_get(qdict, VFIO_USER_CAP_TWIN_SUPPORTED);
+    if (supported == NULL) {
+        return true;
+    }
+    qb = qobject_to(QBool, supported);
+    if (qb == NULL) {
+        error_setg(errp, "malformed %s.%s", VFIO_USER_CAP_TWIN_SOCKET,
+                   VFIO_USER_CAP_TWIN_SUPPORTED);
+        return false;
+    }
+    if (!qbool_get_bool(qb)) {
+        return true;
+    }
+
+    /* a server that enables twin-socket mode must say which fd it sent */
+    index = qdict_get(qdict, VFIO_USER_CAP_TWIN_FD_INDEX);
+    qn = index != NULL ? qobject_to(QNum, index) : NULL;
+    if (qn == NULL || !qnum_get_try_int(qn, &fd_index) || fd_index < 0 ||
+        fd_index >= VFIO_USER_TWIN_MAX_FDS) {
+        error_setg(errp, "%s enabled without a valid %s",
+                   VFIO_USER_CAP_TWIN_SOCKET, VFIO_USER_CAP_TWIN_FD_INDEX);
+        return false;
+    }
+    proxy->twin_fd_index = fd_index;
+    return true;
+}
+
 static struct cap_entry caps_cap[] = {
     { VFIO_USER_CAP_MAX_FDS, check_max_fds },
     { VFIO_USER_CAP_MAX_XFER, check_max_xfer },
@@ -1264,6 +1373,7 @@ static struct cap_entry caps_cap[] = {
     { VFIO_USER_CAP_MIGR, check_migr },
     { VFIO_USER_CAP_MULTI, check_multi },
     { VFIO_USER_CAP_SPARSE_MMAP_FDS, check_sparse_mmap_fds },
+    { VFIO_USER_CAP_TWIN_SOCKET, check_twin_socket },
     { NULL }
 };
 
@@ -1312,6 +1422,7 @@ static GString *caps_json(void)
     QDict *dict = qdict_new();
     QDict *capdict = qdict_new();
     QDict *migdict = qdict_new();
+    QDict *twindict;
     GString *str;
 
     qdict_put_int(migdict, VFIO_USER_CAP_PGSIZE, VFIO_USER_DEF_PGSIZE);
@@ -1325,6 +1436,10 @@ static GString *caps_json(void)
     qdict_put_bool(capdict, VFIO_USER_CAP_MULTI, true);
     qdict_put_bool(capdict, VFIO_USER_CAP_SPARSE_MMAP_FDS, true);
 
+    twindict = qdict_new();
+    qdict_put_bool(twindict, VFIO_USER_CAP_TWIN_SUPPORTED, true);
+    qdict_put_obj(capdict, VFIO_USER_CAP_TWIN_SOCKET, QOBJECT(twindict));
+
     qdict_put_obj(dict, VFIO_USER_CAP, QOBJECT(capdict));
 
     str = qobject_to_json(QOBJECT(dict));
@@ -1332,12 +1447,49 @@ static GString *caps_json(void)
     return str;
 }
 
+/*
+ * Start reading the server's commands from the socket the server sent with
+ * its version reply. Takes ownership of fd, also on failure.
+ */
+static bool vfio_user_start_twin(VFIOUserProxy *proxy, int fd, Error **errp)
+{
+    QIOChannelSocket *sioc;
+
+    sioc = qio_channel_socket_new_fd(fd, errp);
+    if (sioc == NULL) {
+        close(fd);
+        return false;
+    }
+    if (!qio_channel_set_blocking(QIO_CHANNEL(sioc), false, errp)) {
+        object_unref(OBJECT(sioc));
+        return false;
+    }
+
+    WITH_QEMU_LOCK_GUARD(&proxy->lock) {
+        /* vfio_user_shutdown() clears the handlers only of open channels */
+        if (proxy->state != VFIO_PROXY_CONNECTED) {
+            error_setg(errp, "connection closed before the twin socket");
+            object_unref(OBJECT(sioc));
+            return false;
+        }
+        proxy->twin.ioc = QIO_CHANNEL(sioc);
+        qio_channel_set_aio_fd_handler(proxy->twin.ioc, proxy->ctx,
+                                       vfio_user_recv, NULL, NULL,
+                                       &proxy->twin);
+    }
+    trace_vfio_user_twin_socket(proxy->sockname);
+    return true;
+}
+
 bool vfio_user_validate_version(VFIOUserProxy *proxy, Error **errp)
 {
     g_autofree VFIOUserVersion *msgp = NULL;
+    int fdv[VFIO_USER_TWIN_MAX_FDS];
+    VFIOUserFDs fds = { 0, VFIO_USER_TWIN_MAX_FDS, fdv };
     GString *caps;
     const char *reply = "";
     int size, caplen;
+    bool ok = false;
 
     caps = caps_json();
     caplen = caps->len + 1;
@@ -1351,40 +1503,67 @@ bool vfio_user_validate_version(VFIOUserProxy *proxy, Error **errp)
     g_string_free(caps, true);
     trace_vfio_user_version(msgp->major, msgp->minor, msgp->capabilities);
 
-    if (!vfio_user_send_wait(proxy, &msgp->hdr, NULL, 0, errp)) {
-        return false;
+    for (int i = 0; i < VFIO_USER_TWIN_MAX_FDS; i++) {
+        fdv[i] = -1;
+    }
+    proxy->twin_fd_index = -1;
+
+    if (!vfio_user_send_wait(proxy, &msgp->hdr, &fds, 0, errp)) {
+        goto out;
     }
 
     if (msgp->hdr.flags & VFIO_USER_ERROR) {
         error_setg_errno(errp, msgp->hdr.error_reply, "version reply");
-        return false;
+        goto out;
     }
 
     if (msgp->major != VFIO_USER_MAJOR_VER ||
         msgp->minor > VFIO_USER_MINOR_VER) {
         error_setg(errp, "incompatible server version");
-        return false;
+        goto out;
     }
 
     if (msgp->hdr.size < sizeof(*msgp)) {
         error_setg(errp, "short version reply");
-        return false;
+        goto out;
     }
 
     if (msgp->hdr.size > sizeof(*msgp)) {
         reply = msgp->capabilities;
         if (reply[msgp->hdr.size - sizeof(*msgp) - 1] != '\0') {
             error_setg(errp, "corrupt version reply");
-            return false;
+            goto out;
         }
 
         if (!caps_check(proxy, msgp->minor, reply, errp)) {
-            return false;
+            goto out;
+        }
+    }
+
+    if (proxy->twin_fd_index >= 0) {
+        int twin_fd = fdv[proxy->twin_fd_index];
+
+        if (twin_fd < 0) {
+            error_setg(errp, "%s.%s names no file descriptor",
+                       VFIO_USER_CAP_TWIN_SOCKET, VFIO_USER_CAP_TWIN_FD_INDEX);
+            goto out;
+        }
+        fdv[proxy->twin_fd_index] = -1;
+        if (!vfio_user_start_twin(proxy, twin_fd, errp)) {
+            goto out;
         }
     }
 
     trace_vfio_user_version(msgp->major, msgp->minor, reply);
-    return true;
+    ok = true;
+
+out:
+    for (int i = 0; i < VFIO_USER_TWIN_MAX_FDS; i++) {
+        if (fdv[i] >= 0) {
+            close(fdv[i]);
+        }
+    }
+    return ok;
 }
 
 void vfio_user_flush_multi(VFIOUserProxy *proxy)

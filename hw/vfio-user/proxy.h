@@ -54,10 +54,28 @@ enum proxy_state {
 
 typedef QTAILQ_HEAD(VFIOUserMsgQ, VFIOUserMsg) VFIOUserMsgQ;
 
+typedef struct VFIOUserProxy VFIOUserProxy;
+
+/*
+ * One socket of a connection. The main channel carries the client's commands
+ * and the server's replies. In twin-socket mode the twin channel carries the
+ * server's commands and the client's replies; otherwise its ioc is NULL and
+ * both directions share the main channel.
+ */
+typedef struct VFIOUserChannel {
+    VFIOUserProxy *proxy;
+    struct QIOChannel *ioc;
+    /* protected by the proxy lock */
+    VFIOUserMsgQ outgoing;
+    VFIOUserMsg *part_recv;
+    size_t recv_left;
+} VFIOUserChannel;
+
 typedef struct VFIOUserProxy {
     QLIST_ENTRY(VFIOUserProxy) next;
     char *sockname;
-    struct QIOChannel *ioc;
+    VFIOUserChannel main;
+    VFIOUserChannel twin;
     void (*request)(void *opaque, VFIOUserMsg *msg);
     void *req_arg;
     uint64_t max_xfer_size;
@@ -82,13 +100,13 @@ typedef struct VFIOUserProxy {
     VFIOUserMsgQ free;
     VFIOUserMsgQ pending;
     VFIOUserMsgQ incoming;
-    VFIOUserMsgQ outgoing;
     VFIOUserMsg *last_nowait;
-    VFIOUserMsg *part_recv;
-    size_t recv_left;
     VFIOUserWRMulti *wr_multi;
+    /* the length of main.outgoing */
     int num_outgoing;
     enum proxy_state state;
+    /* the twin socket's index in the version reply's fds, or -1 */
+    int twin_fd_index;
 } VFIOUserProxy;
 
 /* VFIOProxy flags */
