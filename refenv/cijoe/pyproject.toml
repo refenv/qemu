@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[project]
+name = "qemu-refenv-cijoe"
+version = "0.1.0"
+description = "CIJOE environment that builds and checks qemu-xnvme for systems-devenv"
+requires-python = ">=3.9"
+
+# The cijoe version xNVMe pins, so the scripts run unchanged in xNVMe's cijoe
+# environment and in this one
+dependencies = [
+    "cijoe==0.9.70",
+]
+
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = []

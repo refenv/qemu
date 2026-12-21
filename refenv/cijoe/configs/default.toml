@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# The steps run on the machine cijoe runs on, as root on Ubuntu 26.04, the
+# release the test hosts run, unless a [cijoe.targets.<name>.ssh] section
+# names another host.
+#
+# The environment says what to build: REFENV_SRC is this tree on that host,
+# REFENV_OUT where the deb goes, and REFENV_N the release number, the <n>
+# of a tag refenv/v<version>-<n>, or 0 for a build of the branch.
+[refenv]
+src = "{{ local.env.REFENV_SRC }}"
+out = "{{ local.env.REFENV_OUT }}"
+n = "{{ local.env.REFENV_N }}"
+
+# Where the deb installs QEMU, beside the archive's QEMU rather than over it
+prefix = "/opt/qemu-xnvme"
