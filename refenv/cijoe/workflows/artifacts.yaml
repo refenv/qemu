@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+---
+doc: |
+  Build and check qemu-refenv, the QEMU of systems-devenv's hosts
+
+  Runs on the release the hosts run, Ubuntu 26.04. Builds this tree's x86_64
+  system emulator, with the vfio-user client changes it carries, packages it
+  as qemu-refenv under 'refenv.prefix', then installs the deb and checks it.
+  The deb lands in 'refenv.out', which a release publishes as is.
+
+steps:
+- name: deps
+  run: |
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get -qy update
+    apt-get -qy install --no-install-recommends \
+      bison build-essential ca-certificates flex git meson ninja-build \
+      pkg-config python3 python3-venv \
+      libaio-dev libcap-ng-dev libfdt-dev libglib2.0-dev libnuma-dev \
+      libpixman-1-dev libseccomp-dev libslirp-dev liburing-dev libzstd-dev \
+      zlib1g-dev
+    git config --global --add safe.directory '*'
+
+- name: qemu_package
+  uses: qemu_package
+
+- name: qemu_check
+  uses: qemu_check
