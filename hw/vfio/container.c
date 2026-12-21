@@ -83,6 +83,14 @@ int vfio_container_dma_map(VFIOContainer *bcontainer,
     return vioc->dma_map(bcontainer, iova, size, vaddr, readonly, mr);
 }
 
+bool vfio_container_maps_peer_mmio(const VFIOContainer *bcontainer,
+                                   MemoryRegion *mr)
+{
+    VFIOIOMMUClass *vioc = VFIO_IOMMU_GET_CLASS(bcontainer);
+
+    return vioc->maps_peer_mmio && vioc->maps_peer_mmio(bcontainer, mr);
+}
+
 int vfio_container_dma_unmap(VFIOContainer *bcontainer,
                              hwaddr iova, uint64_t size,
                              IOMMUTLBEntry *iotlb, bool unmap_all)

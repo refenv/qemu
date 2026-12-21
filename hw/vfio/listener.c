@@ -124,6 +124,31 @@ static MemoryRegion *vfio_translate_iotlb(IOMMUTLBEntry *iotlb, hwaddr *xlat_p,
     return mr;
 }
 
+/*
+ * The BAR of another PCI device that the whole of an IOTLB entry translates
+ * to, if the container maps such a BAR, or NULL.
+ */
+static MemoryRegion *vfio_peer_mmio_iotlb(VFIOContainer *bcontainer,
+                                          IOMMUTLBEntry *iotlb)
+{
+    hwaddr len = iotlb->addr_mask + 1;
+    MemoryRegion *mr;
+    hwaddr xlat;
+
+    if (!VFIO_IOMMU_GET_CLASS(bcontainer)->maps_peer_mmio) {
+        return NULL;
+    }
+    mr = address_space_translate(&address_space_memory,
+                                 iotlb->translated_addr, &xlat, &len,
+                                 iotlb->perm & IOMMU_WO,
+                                 MEMTXATTRS_UNSPECIFIED);
+    if (memory_region_is_ram(mr) || len != iotlb->addr_mask + 1 ||
+        !vfio_container_maps_peer_mmio(bcontainer, mr)) {
+        return NULL;
+    }
+    return mr;
+}
+
 static void vfio_iommu_map_notify(IOMMUNotifier *n, IOMMUTLBEntry *iotlb)
 {
     VFIOGuestIOMMU *giommu = container_of(n, VFIOGuestIOMMU, n);
@@ -154,6 +179,20 @@ static void vfio_iommu_map_notify(IOMMUNotifier *n, IOMMUTLBEntry *iotlb)
 
     if ((iotlb->perm & IOMMU_RW) != IOMMU_NONE) {
         bool read_only;
+
+        mr = vfio_peer_mmio_iotlb(bcontainer, iotlb);
+        if (mr) {
+            ret = vfio_container_dma_map(bcontainer, iova,
+                                         iotlb->addr_mask + 1, NULL,
+                                         !(iotlb->perm & IOMMU_WO), mr);
+            if (ret) {
+                error_report("vfio_container_dma_map(%p, 0x%"HWADDR_PRIx", "
+                             "0x%"HWADDR_PRIx") of peer MMIO %s = %d (%s)",
+                             bcontainer, iova, iotlb->addr_mask + 1,
+                             memory_region_name(mr), ret, strerror(-ret));
+            }
+            goto out;
+        }
 
         mr = vfio_translate_iotlb(iotlb, &xlat, &local_err);
         if (!mr) {

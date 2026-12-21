@@ -84,6 +84,8 @@ void vfio_address_space_insert(VFIOAddressSpace *space,
 int vfio_container_dma_map(VFIOContainer *bcontainer,
                            hwaddr iova, uint64_t size,
                            void *vaddr, bool readonly, MemoryRegion *mr);
+bool vfio_container_maps_peer_mmio(const VFIOContainer *bcontainer,
+                                   MemoryRegion *mr);
 int vfio_container_dma_unmap(VFIOContainer *bcontainer,
                              hwaddr iova, uint64_t size,
                              IOMMUTLBEntry *iotlb, bool unmap_all);
@@ -189,6 +191,17 @@ struct VFIOIOMMUClass {
                      hwaddr iova, uint64_t size,
                      IOMMUTLBEntry *iotlb, bool unmap_all);
 
+    /**
+     * @maps_peer_mmio
+     *
+     * Optional. Whether @dma_map maps @mr, a BAR of another PCI device,
+     * without a process virtual address. A vIOMMU mapping of an IOVA to such
+     * a BAR is then mapped into the container like a mapping to RAM.
+     *
+     * @bcontainer: #VFIOContainer to use
+     * @mr: the memory region the IOVA translates to
+     */
+    bool (*maps_peer_mmio)(const VFIOContainer *bcontainer, MemoryRegion *mr);
 
     /**
      * @attach_device

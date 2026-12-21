@@ -169,34 +169,51 @@ static bool vfio_user_in_bar(PCIDevice *pdev, MemoryRegion *mr)
     return false;
 }
 
+/* Whether @mr lies in a BAR of a PCI device other than the container's own */
+static bool vfio_user_is_peer_bar(const VFIOUserContainer *container,
+                                  MemoryRegion *mr)
+{
+    Object *owner = memory_region_owner(mr);
+
+    if (memory_region_is_ram(mr) || memory_region_is_iommu(mr) ||
+        memory_region_is_romd(mr)) {
+        return false;
+    }
+    return owner != NULL && owner != container->owner &&
+           object_dynamic_cast(owner, TYPE_PCI_DEVICE) != NULL &&
+           vfio_user_in_bar(PCI_DEVICE(owner), mr);
+}
+
+static bool vfio_user_maps_peer_mmio(const VFIOContainer *bcontainer,
+                                     MemoryRegion *mr)
+{
+    const VFIOUserContainer *container = VFIO_IOMMU_USER(bcontainer);
+
+    return (container->proxy->flags & VFIO_PROXY_PEER_MMIO) &&
+           vfio_user_is_peer_bar(container, mr);
+}
+
 /*
  * The page-aligned part of a section that lies in a BAR of another PCI
  * device, or false for any other section. Only whole pages are mapped, so a
  * BAR smaller than a page, and the part of a page that a subregion such as an
  * MSI-X table splits off, cannot be reached. Behind a vIOMMU that translates
- * the device's DMA, every section is an IOMMU region and nothing is mapped.
+ * the device's DMA, every section is an IOMMU region, and the vIOMMU's map
+ * notifications map the BARs instead, through vfio_user_maps_peer_mmio().
  */
 static bool vfio_user_peer_range(VFIOUserContainer *container,
                                  MemoryRegionSection *section,
                                  hwaddr *iova, hwaddr *size)
 {
     VFIOContainer *bcontainer = VFIO_IOMMU(container);
-    MemoryRegion *mr = section->mr;
-    Object *owner = memory_region_owner(mr);
     hwaddr pgsize = 1ULL << ctz64(bcontainer->pgsizes);
     hwaddr start, end;
 
-    if (memory_region_is_ram(mr) || memory_region_is_iommu(mr) ||
-        memory_region_is_romd(mr)) {
-        return false;
-    }
     /* As vfio_listener_skipped_section(): a BAR being sized lands here */
     if (section->offset_within_address_space & (1ULL << 63)) {
         return false;
     }
-    if (owner == NULL || owner == container->owner ||
-        object_dynamic_cast(owner, TYPE_PCI_DEVICE) == NULL ||
-        !vfio_user_in_bar(PCI_DEVICE(owner), mr)) {
+    if (!vfio_user_is_peer_bar(container, section->mr)) {
         return false;
     }
 
@@ -459,6 +476,7 @@ static void vfio_iommu_user_class_init(ObjectClass *klass, const void *data)
     vioc->listener_commit = vfio_user_listener_commit,
     vioc->dma_map = vfio_user_dma_map;
     vioc->dma_unmap = vfio_user_dma_unmap;
+    vioc->maps_peer_mmio = vfio_user_maps_peer_mmio;
     vioc->attach_device = vfio_user_device_attach;
     vioc->detach_device = vfio_user_device_detach;
     vioc->set_dirty_page_tracking = vfio_user_set_dirty_page_tracking;
